@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.env
+*.log
+logs/
+spend.json
+history.txt
+key.txt
+config.json

@@ -1,0 +1,15 @@
+{
+  "project": "C:/path/to/your/project",
+  "model": "sonnet",
+  "budget": 5.0,
+  "mode": "acceptEdits",
+  "prompt_label": "> ",
+  "handoff_file": "docs/HANDOFF.md",
+  "instructions": "",
+  "credit": { "total": 100, "expires": "2026-12-31", "reserve": 3 },
+  "agents": {
+    "light":  { "model": "haiku",  "effort": "low" },
+    "worker": { "model": "sonnet", "effort": "medium" },
+    "deep":   { "model": "opus",   "effort": "high" }
+  }
+}
