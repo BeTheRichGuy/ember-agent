@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -20,11 +21,16 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    HookMatcher,
     PermissionResultAllow,
     PermissionResultDeny,
     ResultMessage,
     StreamEvent,
     SystemMessage,
+    TaskNotificationMessage,
+    TaskProgressMessage,
+    TaskStartedMessage,
+    TaskUpdatedMessage,
     TextBlock,
     ToolUseBlock,
     list_sessions,
@@ -34,6 +40,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.patch_stdout import patch_stdout
 
 from . import __version__
 
@@ -59,6 +66,10 @@ DEFAULT_CONFIG = {
         "worker": {"model": "sonnet", "effort": "medium"},
         "deep": {"model": "opus", "effort": "high"},
     },
+    # 멈춤 감지: 서브에이전트·답변이 warn_min 분 동안 소식이 없으면 경고, abort_min 분이면 중단
+    "watchdog": {"warn_min": 5, "abort_min": 20, "auto_abort": True, "tool_timeout_min": 10},
+    # 동시에 하나만 돌릴 셸 명령 (정규식). 예: Unity 배치 테스트 ["agent_tests\\.ps1", "-batchmode"]
+    "serial_commands": [],
 }
 
 
@@ -148,6 +159,20 @@ class State:
         self.client = None
         self.loop = None
         self.sdk_mode = None       # SDK 쪽에 마지막으로 반영된 권한 모드
+        self.turn_done = None      # asyncio.Event: 지금 턴의 ResultMessage 가 오면 켜짐
+        self.last_msg = time.time()  # 런타임에서 마지막으로 무엇이든 받은 시각
+        self.tasks = {}            # task_id -> 서브에이전트·백그라운드 작업 상태
+        self.serial_running = {}   # tool_use_id -> (정규식, 시작 시각, 명령) 동시 실행 제한 명령
+
+
+class Task:
+    def __init__(self, task_id, desc, kind, tool_use_id):
+        self.id, self.desc, self.kind, self.tool_use_id = task_id, desc or "", kind or "", tool_use_id
+        self.start = self.last = time.time()
+        self.last_tool = ""
+        self.status = "running"
+        self.tokens = 0
+        self.warned = False
 
 
 S = State()
@@ -179,6 +204,8 @@ def guide():
   deep   = 기획·설계·어려운 디버깅 (비싸니 꼭 필요할 때만)
   가벼운 일은 직접 하거나 light 에 맡기고, 서로 독립인 일만 나눠 맡긴다. 최종 판단과 결과 검증은 직접 한다.
 - 서브에이전트를 쓸 때는 어떤 에이전트에 무엇을 맡기는지 한 줄로 밝힌다.
+- 서브에이전트·백그라운드 작업의 진행 상태는 ember-agent 가 자동으로 보여 준다. 하트비트·상태판 스크립트를 따로 만들지 않는다.
+- 오래 걸리는 명령(빌드·테스트)은 끝나는 시간을 정해 돌리고, 같은 무거운 명령을 여러 에이전트가 동시에 돌리지 않게 나눈다.
 """
     if S.cfg.get("handoff_file"):
         g += f"- 작업을 시작하기 전에 {S.cfg['handoff_file']} 를 읽고 현재 상태와 규칙을 따른다.\n"
@@ -229,6 +256,8 @@ LOCAL_COMMANDS = {
     "/mode": "권한 모드: /mode 묻기|수정허락|계획|자동 (Shift+Tab 으로도 바뀜)",
     "/budget": "이번 실행 예산 보기",
     "/auto": "자율 모드: /auto [횟수] [목표]",
+    "/tasks": "서브에이전트·백그라운드 작업 상태",
+    "/stop": "작업 멈추기: /stop 번호 (번호는 /tasks 에서)",
     "/resume": "지난 대화 골라 이어가기",
     "/new": "새 대화 (=/clear)",
     "/clear": "새 대화",
@@ -314,7 +343,18 @@ def toolbar():
     ctx = f" · 문맥 {S.ctx_pct:.0f}%" if S.ctx_pct is not None else ""
     left = credit_left()
     cr = f" · 크레딧 ~${left:.2f}" if left is not None else ""
-    return f" {S.model} · 모드 {MODES[S.mode][0]} (Shift+Tab){ctx} · 이번 실행 ${S.run_cost:.2f}{cr}"
+    run = [t for t in S.tasks.values() if t.status == "running"]
+    tk = ""
+    if run:
+        quiet = max(time.time() - t.last for t in run)
+        tk = f" · 작업 {len(run)}개 (가장 조용한 것 {fmt_age(quiet)}, /tasks)"
+    busy = " · 답변 중" if S.busy else ""
+    return f" {S.model} · 모드 {MODES[S.mode][0]} (Shift+Tab){busy}{tk}{ctx} · 이번 실행 ${S.run_cost:.2f}{cr}"
+
+
+def fmt_age(sec):
+    sec = int(sec)
+    return f"{sec}초" if sec < 60 else f"{sec // 60}분" if sec < 3600 else f"{sec // 3600}시간 {sec % 3600 // 60}분"
 
 
 SESSION = None
@@ -360,23 +400,70 @@ async def ask_permission(tool_name, tool_input, context):
         ans = await ask_line("  답 (번호나 글) > ")
         return PermissionResultDeny(message=f"질문 창 대신 사용자가 터미널에서 답함: {ans}")
 
+    # 포그라운드 셸 명령은 끝나는 시간을 정해 둔다 (멈춘 명령이 턴 전체를 붙잡지 않게)
+    upd = None
+    if tool_name in ("Bash", "PowerShell") and not tool_input.get("run_in_background"):
+        cap = int(S.cfg["watchdog"].get("tool_timeout_min", 10) * 60000)
+        if not tool_input.get("timeout") or tool_input["timeout"] > cap:
+            upd = {**tool_input, "timeout": cap}
+    allow = PermissionResultAllow(updated_input=upd)
+
     if tool_name in READ_TOOLS or tool_name in ALWAYS:
-        return PermissionResultAllow()
+        return allow
     if tool_name in EDIT_TOOLS and S.mode in ("acceptEdits", "bypass"):
-        return PermissionResultAllow()
+        return allow
     if S.auto or S.mode == "bypass":
-        return PermissionResultAllow()
+        return allow
 
     detail = cmd or tool_input.get("file_path") or tool_input.get("description") or str(tool_input)[:300]
     say(f"\n\033[33m[허락 필요] {tool_name}: {detail}\033[0m")
     ans = await ask_line("  실행할까요? (y 이번만 / a 이 도구 계속 허락 / n 거절, 또는 하고 싶은 말) > ")
     if ans.lower() == "a":
         ALWAYS.add(tool_name)
-        return PermissionResultAllow()
+        return allow
     if ans.lower() in ("y", "yes", "ㅛ", ""):
-        return PermissionResultAllow()
+        return allow
     msg = "사용자가 거절했습니다." if ans.lower() in ("n", "no", "ㅜ") else f"사용자가 거절하며 말함: {ans}"
     return PermissionResultDeny(message=msg)
+
+
+# ---------- 훅: 권한 설정과 무관하게 항상 적용 ----------
+def _deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "permissionDecision": "deny", "permissionDecisionReason": reason}}
+
+
+async def pre_shell_hook(data, tool_use_id, context):
+    cmd = str((data.get("tool_input") or {}).get("command", ""))
+    if any(re.search(p, cmd, re.I) for p in BLOCKED):
+        say(f"\033[31m[차단] {cmd[:200]}\033[0m")
+        return _deny("ember-agent 가 막아 둔 위험 명령입니다(push·강제 삭제·되돌리기 등). 다른 방법을 쓰거나 사람에게 넘기세요.")
+    for pat in S.cfg.get("serial_commands") or []:
+        if re.search(pat, cmd, re.I):
+            for tid, (p, started, other) in S.serial_running.items():
+                if p == pat:
+                    say(f"\033[33m[대기 필요] 같은 종류 명령이 {fmt_age(time.time() - started)}째 실행 중이라 막음: {cmd[:120]}\033[0m")
+                    return _deny(f"같은 종류의 무거운 명령이 이미 {fmt_age(time.time() - started)}째 돌고 있습니다"
+                                 f"({other[:120]}). 동시에 하나만 돌릴 수 있습니다. 다른 일을 먼저 하고 나중에 다시 시도하세요.")
+            if tool_use_id:  # 포그라운드는 PostToolUse, 백그라운드는 작업 끝(TaskNotification)에서 푼다
+                S.serial_running[tool_use_id] = (pat, time.time(), cmd)
+            break
+    return {}
+
+
+async def post_shell_hook(data, tool_use_id, context):
+    if tool_use_id in S.serial_running and not (data.get("tool_input") or {}).get("run_in_background"):
+        S.serial_running.pop(tool_use_id, None)
+    return {}
+
+
+def make_hooks():
+    m = "Bash|PowerShell"
+    return {
+        "PreToolUse": [HookMatcher(matcher=m, hooks=[pre_shell_hook])],
+        "PostToolUse": [HookMatcher(matcher=m, hooks=[post_shell_hook])],
+        "PostToolUseFailure": [HookMatcher(matcher=m, hooks=[post_shell_hook])],
+    }
 
 
 # ---------- 출력 ----------
@@ -394,7 +481,57 @@ def tool_summary(b):
     return f"{b.name} {str(arg)[:120]}"
 
 
+def task_by_tool_use(tool_use_id):
+    for t in S.tasks.values():
+        if t.tool_use_id == tool_use_id:
+            return t
+    return None
+
+
+def track(msg):
+    """서브에이전트·백그라운드 작업의 시작/진행/끝을 SDK 이벤트로 기록한다 (에이전트의 자기 보고에 기대지 않음)."""
+    now = time.time()
+    S.last_msg = now
+    if isinstance(msg, TaskStartedMessage):
+        S.tasks[msg.task_id] = Task(msg.task_id, msg.description, msg.task_type, msg.tool_use_id)
+        say(f"\033[90m  ▶ 작업 시작: {msg.description}\033[0m")
+        return
+    if isinstance(msg, TaskProgressMessage):
+        t = S.tasks.get(msg.task_id)
+        if t:
+            t.last, t.warned = now, False
+            t.last_tool = msg.last_tool_name or t.last_tool
+            if msg.usage:
+                t.tokens = msg.usage.get("total_tokens", t.tokens)
+        return
+    if isinstance(msg, (TaskNotificationMessage, TaskUpdatedMessage)):
+        t = S.tasks.get(msg.task_id)
+        if isinstance(msg, TaskUpdatedMessage):
+            status = msg.status or (msg.patch or {}).get("status")
+        else:
+            status = msg.status
+        if t and status and status not in ("running", "pending"):
+            if t.status == "running":
+                summary = getattr(msg, "summary", "") or ""
+                say(f"\033[90m  ■ 작업 끝({status}, {fmt_age(now - t.start)}): {t.desc}"
+                    + (f" - {summary[:150]}" if summary else "") + "\033[0m")
+            t.status = status
+            S.serial_running.pop(t.tool_use_id, None)  # 백그라운드 무거운 명령이 끝남
+        return
+    parent = getattr(msg, "parent_tool_use_id", None)
+    if parent:
+        t = task_by_tool_use(parent)
+        if t:
+            t.last, t.warned = now, False
+            if isinstance(msg, AssistantMessage):
+                for b in msg.content:
+                    if isinstance(b, ToolUseBlock):
+                        t.last_tool = b.name
+
+
 def show(msg):
+    if isinstance(msg, (TaskStartedMessage, TaskProgressMessage, TaskNotificationMessage, TaskUpdatedMessage)):
+        return
     if isinstance(msg, StreamEvent):
         if msg.parent_tool_use_id:
             return
@@ -458,6 +595,7 @@ def make_options(resume, cont, budget, lite):
         agents=make_agents(),
         permission_mode=MODES[S.mode][1],
         can_use_tool=ask_permission,
+        hooks=make_hooks(),
         continue_conversation=cont and not resume,
         resume=resume,
         max_budget_usd=budget,
@@ -477,7 +615,7 @@ async def control(make_call, what, timeout=15, tries=2):
             err = e
             if n + 1 < tries:
                 await asyncio.sleep(1)
-    say(f"[90m  · {what} 요청이 응답하지 않아 건너뜁니다 ({type(err).__name__}: {str(err)[:80]})[0m")
+    say(f"\033[90m  · {what} 요청이 응답하지 않아 건너뜁니다 ({type(err).__name__}: {str(err)[:80]})\033[0m")
     return False, None
 
 
@@ -494,15 +632,16 @@ async def ask(text):
     S.busy = True
     S.last_text = ""
     S.last_result = None
+    S.turn_done.clear()
     try:
         want = MODES[S.mode][1]
         if want != S.sdk_mode:  # 모드가 바뀌었을 때만 보낸다
             ok, _ = await control(lambda: S.client.set_permission_mode(want), "권한 모드 변경")
             if ok:
                 S.sdk_mode = want
+        S.last_msg = time.time()
         await S.client.query(text)
-        async for msg in S.client.receive_response():
-            show(msg)
+        await S.turn_done.wait()  # 메시지는 reader() 가 계속 읽어서 화면에 낸다
     except Exception as e:  # 한 답변이 실패해도 세션은 살려 둔다
         say(f"\n\033[31m[오류] 이번 답변이 실패했습니다: {type(e).__name__}: {str(e)[:200]}\033[0m")
         say("\033[90m  같은 말을 다시 보내거나, 계속 안 되면 /new 로 새 대화를 여세요.\033[0m")
@@ -510,6 +649,70 @@ async def ask(text):
         S.busy = False
         S.streamed = False
     await update_context()
+
+
+async def reader():
+    """런타임이 내보내는 메시지를 쉬지 않고 읽는다.
+    입력을 기다리는 동안에도 읽어야 한다. 읽지 않으면 SDK 버퍼(100개)가 차서
+    런타임 전체가 멈추고, 백그라운드 서브에이전트도 같이 멈춘다 (0.1.1 까지의 버그)."""
+    try:
+        async for msg in S.client.receive_messages():
+            track(msg)
+            show(msg)
+            if isinstance(msg, ResultMessage):
+                S.turn_done.set()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        say(f"\n\033[31m[연결 끊김] 런타임과의 연결이 끊겼습니다: {type(e).__name__}: {str(e)[:200]}\033[0m")
+        say("\033[90m  /new 로 새 대화를 열거나 ember-agent -c 로 다시 시작하세요.\033[0m")
+    finally:
+        S.turn_done.set()
+
+
+async def watchdog():
+    """조용해진 서브에이전트·답변을 찾아 경고하고, 너무 오래면 멈춘다."""
+    while True:
+        await asyncio.sleep(20)
+        await check_stalls()
+
+
+async def check_stalls():
+    w = S.cfg["watchdog"]
+    warn, abort = w.get("warn_min", 5) * 60, w.get("abort_min", 20) * 60
+    now = time.time()
+    for n, t in enumerate(list(S.tasks.values()), 1):
+        if t.status != "running":
+            continue
+        idle = now - t.last
+        if idle > abort and w.get("auto_abort", True):
+            say(f"\n\033[31m[멈춤 감지] '{t.desc}' 가 {fmt_age(idle)}째 소식이 없어 중단합니다.\033[0m")
+            ok, _ = await control(lambda: S.client.stop_task(t.id), "작업 중단")
+            t.status = "stopped(멈춤 감지)" if ok else t.status
+            t.last = now  # 중단이 안 먹혀도 20초마다 반복하지 않게
+        elif idle > warn and not t.warned:
+            t.warned = True
+            say(f"\n\033[33m[조용함] '{t.desc}' 가 {fmt_age(idle)}째 소식이 없습니다"
+                f" (마지막 도구 {t.last_tool or '-'}). /tasks 로 보고 /stop {n} 으로 멈출 수 있어요.\033[0m")
+    if S.busy and now - S.last_msg > abort and w.get("auto_abort", True):
+        say(f"\n\033[31m[멈춤 감지] 답변이 {fmt_age(now - S.last_msg)}째 아무 소식이 없어 중단합니다.\033[0m")
+        S.last_msg = now
+        await control(S.client.interrupt, "중단", tries=1)
+
+
+def print_tasks():
+    if not S.tasks:
+        print("서브에이전트·백그라운드 작업이 없습니다.")
+        return
+    now = time.time()
+    for n, t in enumerate(S.tasks.values(), 1):
+        mark = "▶" if t.status == "running" else "■"
+        tok = f" · {t.tokens:,}토큰" if t.tokens else ""
+        print(f"  {n:>2}. {mark} {t.desc[:60]}  [{t.kind}] {t.status} · 시작 {fmt_age(now - t.start)} 전"
+              f" · 마지막 활동 {fmt_age(now - t.last)} 전 · 마지막 도구 {t.last_tool or '-'}{tok}")
+    if S.serial_running:
+        for p, started, cmd in S.serial_running.values():
+            print(f"  동시 실행 제한 중: {cmd[:80]} ({fmt_age(now - started)}째)")
 
 
 def run_shell(cmd):
@@ -580,10 +783,23 @@ async def handle_command(text, lite, budget):
     cmd = text.split()
     head = cmd[0]
     if head in ("/exit", "/quit", "exit"):
-        print(f"\n끝. {cost_line()}")
-        os._exit(0)
+        if await confirm_exit():
+            print(f"\n끝. {cost_line()}")
+            os._exit(0)
+        return True
     if head == "/help":
         print(HELP)
+    elif head == "/tasks":
+        print_tasks()
+    elif head == "/stop":
+        items = list(S.tasks.values())
+        if len(cmd) == 2 and cmd[1].isdigit() and 1 <= int(cmd[1]) <= len(items):
+            t = items[int(cmd[1]) - 1]
+            ok, _ = await control(lambda: S.client.stop_task(t.id), "작업 중단")
+            if ok:
+                print(f"[중단 요청] {t.desc}")
+        else:
+            print("쓰는 법: /stop 번호  (번호는 /tasks 에서)")
     elif head == "/cost":
         print(cost_line())
     elif head == "/budget":
@@ -653,38 +869,58 @@ async def run_chat(cont, budget, lite, auto):
     print("  /help 로 명령 보기 · Tab 자동완성 · Shift+Tab 모드\n")
 
     resume = None
-    while True:
-        async with ClaudeSDKClient(options=make_options(resume, cont, budget, lite)) as client:
-            S.client = client
-            S.sdk_mode = MODES[S.mode][1]
-            S.session_cost = 0.0
-            cont = False
-            if resume:
-                print("[이어가기] 지난 대화를 불러왔습니다.")
-            if auto:
-                await run_auto(*auto)
-                auto = None
-            restart = None
-            while restart is None:
+    with patch_stdout(raw=True):  # 입력을 기다리는 동안 들어온 출력도 입력줄 위로 찍는다
+        while True:
+            async with ClaudeSDKClient(options=make_options(resume, cont, budget, lite)) as client:
+                S.client = client
+                S.sdk_mode = MODES[S.mode][1]
+                S.session_cost = 0.0
+                S.tasks.clear()
+                S.serial_running.clear()
+                S.turn_done = asyncio.Event()
+                bg = [asyncio.create_task(reader()), asyncio.create_task(watchdog())]
+                cont = False
+                if resume:
+                    print("[이어가기] 지난 대화를 불러왔습니다.")
                 try:
-                    text = (await SESSION.prompt_async(S.cfg.get("prompt_label") or "> ")).strip()
-                except (EOFError, KeyboardInterrupt):
-                    print(f"\n끝. {cost_line()}")
-                    return
-                if text.endswith("\\"):
-                    more = await SESSION.prompt_async("   … ")
-                    text = text[:-1] + "\n" + more
-                if not text:
-                    continue
-                if text.startswith("!"):
-                    run_shell(text[1:].strip())
-                    continue
-                r = await handle_command(text, lite, budget) if text.startswith("/") or text == "exit" else False
-                if isinstance(r, tuple):
-                    restart = r
-                elif not r:
-                    await ask(text)
-            resume = restart[1]
+                    if auto:
+                        await run_auto(*auto)
+                        auto = None
+                    restart = None
+                    while restart is None:
+                        try:
+                            text = (await SESSION.prompt_async(S.cfg.get("prompt_label") or "> ")).strip()
+                        except (EOFError, KeyboardInterrupt):
+                            if await confirm_exit():
+                                print(f"\n끝. {cost_line()}")
+                                return
+                            continue
+                        if text.endswith("\\"):
+                            more = await SESSION.prompt_async("   … ")
+                            text = text[:-1] + "\n" + more
+                        if not text:
+                            continue
+                        if text.startswith("!"):
+                            run_shell(text[1:].strip())
+                            continue
+                        r = await handle_command(text, lite, budget) if text.startswith("/") or text == "exit" else False
+                        if isinstance(r, tuple):
+                            restart = r
+                        elif not r:
+                            await ask(text)
+                finally:
+                    for t in bg:
+                        t.cancel()
+                resume = restart[1]
+
+
+async def confirm_exit():
+    run = [t for t in S.tasks.values() if t.status == "running"]
+    if not run:
+        return True
+    print(f"\n아직 돌고 있는 작업이 {len(run)}개 있어요. 끝내면 같이 멈춥니다.")
+    print_tasks()
+    return (await ask_line("  그래도 끝낼까요? (y 끝내기 / Enter 계속) > ")).lower() in ("y", "yes", "ㅛ")
 
 
 def main(argv=None):

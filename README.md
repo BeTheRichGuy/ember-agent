@@ -70,6 +70,8 @@ ember-agent --test           # 아주 짧은 요청 1번 (과금 확인용, 1센
 | `/mcp` | MCP 서버 상태 |
 | `/cost` | 비용 (이번 실행 / 지금까지 / 크레딧 남은 추정) |
 | `/skills 검색어` | 스킬 찾기 |
+| `/tasks` | 돌고 있는 서브에이전트·백그라운드 작업과 마지막 소식 시각 |
+| `/stop 2` | `/tasks`의 2번 작업 멈추기 |
 | `/exit` | 끝내기 |
 | `/compact`, `/init`, `/스킬이름` … | Claude Code 슬래시 명령·스킬로 그대로 전달 |
 | `!git status` | 셸 명령을 바로 실행하고, 결과를 다음 질문에 붙여 보냄 |
@@ -96,6 +98,15 @@ ember-agent --test           # 아주 짧은 요청 1번 (과금 확인용, 1센
 | light | haiku · low | 파일 찾기, 조회, 반복 점검 (읽기만) |
 | worker | sonnet · medium | 일반 구현, 테스트, 리서치 정리 |
 | deep | opus · high | 기획, 설계, 어려운 디버깅 |
+
+### 작업 상태와 멈춤 감지
+
+서브에이전트나 백그라운드 명령이 돌면 화면에 `▶ 작업 시작`, `■ 작업 끝`이 나오고, 아래 상태줄에 `작업 N개 (가장 조용한 것 X분)`이 보여요. 입력을 기다리는 동안에도 결과를 계속 받아요.
+
+- 작업이 `warn_min`(기본 5분) 동안 아무 소식이 없으면 한 번 알려 줘요.
+- `abort_min`(기본 20분) 동안 없으면 그 작업을 자동으로 멈춰요 (`auto_abort`).
+- 앞에서 바로 도는 셸 명령은 `tool_timeout_min`(기본 10분)을 넘지 못해요.
+- `serial_commands`에 적은 패턴(정규식)에 맞는 명령은 한 번에 하나만 돌아요. Unity 테스트처럼 같은 잠금 파일을 쓰는 무거운 명령에 쓰세요.
 
 ### 자율 모드
 
@@ -142,6 +153,9 @@ ember-agent --auto 3 --goal "로그인 화면 버그 정리"
 | `instructions` | 시스템 프롬프트에 덧붙일 말 |
 | `credit.total` / `expires` / `reserve` | 크레딧 남은 추정용. `reserve` 아래면 자율 모드가 멈춰요 |
 | `agents.light/worker/deep` | 서브에이전트별 `model`, `effort` |
+| `watchdog.warn_min` / `abort_min` / `auto_abort` | 조용한 작업 알림·자동 중단 시간(분) |
+| `watchdog.tool_timeout_min` | 앞에서 도는 셸 명령의 최대 시간(분) |
+| `serial_commands` | 동시에 하나만 돌릴 명령 정규식 목록 |
 
 `EMBER_AGENT_HOME` 환경 변수로 설정 폴더를 바꿀 수 있어요.
 
@@ -192,6 +206,10 @@ output to your next message.
 
 Config lives in `~/.ember-agent/config.json`. See the table above and [config.example.json](config.example.json).
 The UI text is Korean, and the agent replies in your language.
+
+### Task status and stall detection (0.2)
+
+Subagent and background-task events are shown live (`/tasks`, `/stop N`). Messages are read continuously, even while you are typing, so background work never blocks on an unread buffer. Silent tasks are reported after `watchdog.warn_min` and stopped after `watchdog.abort_min`. Foreground shell commands are capped at `watchdog.tool_timeout_min`, and commands matching `serial_commands` run one at a time.
 
 ## License
 

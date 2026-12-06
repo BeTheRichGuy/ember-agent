@@ -6,10 +6,33 @@
   "prompt_label": "> ",
   "handoff_file": "docs/HANDOFF.md",
   "instructions": "",
-  "credit": { "total": 100, "expires": "2026-12-31", "reserve": 3 },
+  "credit": {
+    "total": 100,
+    "expires": "2026-12-31",
+    "reserve": 3
+  },
   "agents": {
-    "light":  { "model": "haiku",  "effort": "low" },
-    "worker": { "model": "sonnet", "effort": "medium" },
-    "deep":   { "model": "opus",   "effort": "high" }
-  }
+    "light": {
+      "model": "haiku",
+      "effort": "low"
+    },
+    "worker": {
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "deep": {
+      "model": "opus",
+      "effort": "high"
+    }
+  },
+  "watchdog": {
+    "warn_min": 5,
+    "abort_min": 20,
+    "auto_abort": true,
+    "tool_timeout_min": 10
+  },
+  "serial_commands": [
+    "run_tests\\.ps1",
+    "-batchmode"
+  ]
 }
