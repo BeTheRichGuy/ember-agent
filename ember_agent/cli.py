@@ -147,6 +147,7 @@ class State:
         self.log = None
         self.client = None
         self.loop = None
+        self.sdk_mode = None       # SDK 쪽에 마지막으로 반영된 권한 모드
 
 
 S = State()
@@ -465,11 +466,25 @@ def make_options(resume, cont, budget, lite):
     )
 
 
+async def control(make_call, what, timeout=15, tries=2):
+    """Claude Code 런타임에 보내는 제어 요청. 응답이 늦거나 실패해도 세션을 죽이지 않는다.
+    (서브에이전트가 뒤에서 돌고 있으면 런타임이 제어 요청에 늦게 답할 수 있다)
+    성공하면 (True, 결과), 실패하면 (False, None)."""
+    for n in range(tries):
+        try:
+            return True, await asyncio.wait_for(make_call(), timeout)
+        except Exception as e:  # 시간 초과, 연결 오류 등
+            err = e
+            if n + 1 < tries:
+                await asyncio.sleep(1)
+    say(f"[90m  · {what} 요청이 응답하지 않아 건너뜁니다 ({type(err).__name__}: {str(err)[:80]})[0m")
+    return False, None
+
+
 async def update_context():
-    try:
-        S.ctx_pct = (await S.client.get_context_usage())["percentage"]
-    except Exception:
-        pass
+    ok, u = await control(S.client.get_context_usage, "문맥 사용량", timeout=5, tries=1)
+    if ok and u:
+        S.ctx_pct = u["percentage"]
 
 
 async def ask(text):
@@ -480,10 +495,17 @@ async def ask(text):
     S.last_text = ""
     S.last_result = None
     try:
-        await S.client.set_permission_mode(MODES[S.mode][1])
+        want = MODES[S.mode][1]
+        if want != S.sdk_mode:  # 모드가 바뀌었을 때만 보낸다
+            ok, _ = await control(lambda: S.client.set_permission_mode(want), "권한 모드 변경")
+            if ok:
+                S.sdk_mode = want
         await S.client.query(text)
         async for msg in S.client.receive_response():
             show(msg)
+    except Exception as e:  # 한 답변이 실패해도 세션은 살려 둔다
+        say(f"\n\033[31m[오류] 이번 답변이 실패했습니다: {type(e).__name__}: {str(e)[:200]}\033[0m")
+        say("\033[90m  같은 말을 다시 보내거나, 계속 안 되면 /new 로 새 대화를 여세요.\033[0m")
     finally:
         S.busy = False
         S.streamed = False
@@ -567,19 +589,22 @@ async def handle_command(text, lite, budget):
     elif head == "/budget":
         print(f"이번 실행 예산 ${budget} (다음 실행에서 --budget 으로 바꿈)")
     elif head == "/context":
-        u = await S.client.get_context_usage()
+        ok, u = await control(S.client.get_context_usage, "문맥 사용량")
+        if not ok:
+            return True
         S.ctx_pct = u["percentage"]
         print(f"문맥 {u['totalTokens']:,} / {u['maxTokens']:,} 토큰 ({u['percentage']:.0f}%)")
         for c in u["categories"]:
             print(f"  {c.get('name', '')}: {c.get('tokens', 0):,}")
     elif head == "/mcp":
-        st = await S.client.get_mcp_status()
-        for s in st.get("mcpServers", []):
+        ok, st = await control(S.client.get_mcp_status, "MCP 상태")
+        for s in [] if not ok else st.get("mcpServers", []):
             print(f"  {s.get('name')}: {s.get('status')}")
     elif head == "/model" and len(cmd) == 2:
-        S.model = cmd[1]
-        await S.client.set_model(S.model)
-        print(f"[모델] {S.model}")
+        ok, _ = await control(lambda: S.client.set_model(cmd[1]), "모델 변경")
+        if ok:
+            S.model = cmd[1]
+            print(f"[모델] {S.model}")
     elif head == "/mode":
         if len(cmd) == 2 and cmd[1] in MODE_BY_NAME:
             S.mode = MODE_BY_NAME[cmd[1]]
@@ -615,7 +640,7 @@ async def run_chat(cont, budget, lite, auto):
         if S.busy and S.client:
             say("\n\033[33m[중단] 이번 답변을 멈춥니다.\033[0m")
             S.stop_auto = True
-            asyncio.run_coroutine_threadsafe(S.client.interrupt(), S.loop)
+            asyncio.run_coroutine_threadsafe(control(S.client.interrupt, "중단", tries=1), S.loop)
         else:
             print(f"\n끝. {cost_line()}")
             os._exit(0)
@@ -631,6 +656,7 @@ async def run_chat(cont, budget, lite, auto):
     while True:
         async with ClaudeSDKClient(options=make_options(resume, cont, budget, lite)) as client:
             S.client = client
+            S.sdk_mode = MODES[S.mode][1]
             S.session_cost = 0.0
             cont = False
             if resume:
